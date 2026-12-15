@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import { initial, other } from "../lib/game.ts";
-import { createLobbyHandler } from "../lib/lobbies.ts";
+import { createLobbies } from "../lib/lobbies.ts";
 
 function localApi(seatByte = () => 0, db = new DatabaseSync(":memory:")) {
   db.exec(
@@ -12,20 +12,24 @@ function localApi(seatByte = () => 0, db = new DatabaseSync(":memory:")) {
       "utf8",
     ),
   );
-  const post = createLobbyHandler(db, (bytes) => {
+  const lobbies = createLobbies(db, (bytes) => {
     if (bytes.length !== 1) return crypto.getRandomValues(bytes);
     bytes[0] = seatByte();
     return bytes;
   });
-  return async (key, action, code, rev, at, params = {}) => {
+  const send = async (key, action, code, rev, at, params = {}) => {
     const req = new Request("https://localhost/api/game", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action, code, key, rev, at, ...params }),
     });
-    const res = await post(req);
+    const res = await lobbies.post(req);
     return { status: res.status, ...(await res.json()) };
   };
+  return Object.assign(send, {
+    subscribe: lobbies.subscribe,
+    close: lobbies.close,
+  });
 }
 test("concurrent join, moves, resume, restart and passes", async () => {
   let draws = 0;
@@ -77,6 +81,77 @@ test("concurrent join, moves, resume, restart and passes", async () => {
   assert.equal((await send(a, "sync", code)).game.outcome, "draw");
   assert.equal((await send(guest, "sync", code)).side, joined.side);
   assert.equal(draws, initialDraws);
+});
+
+test("subscriptions push seat changes and settle an idle clock once", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100_000 });
+  const send = localApi(() => 1);
+  t.after(send.close);
+  const host = crypto.randomUUID();
+  const guest = crypto.randomUUID();
+  const { code } = await send(host, "create");
+  const hostEvents = [];
+  const guestEvents = [];
+  const ended = [];
+  await send.subscribe(
+    { code, key: host },
+    (room) => hostEvents.push(room),
+    () => ended.push("host"),
+  );
+  assert.equal(hostEvents[0].side, 1);
+  assert.equal(hostEvents[0].ready, false);
+  const forbidden = await send.subscribe(
+    { code, key: guest },
+    () => assert.fail("Unexpected snapshot"),
+    () => {},
+  );
+  assert.equal(forbidden.status, 403);
+  await send(host, "control", code, 1, null, {
+    control: { minutes: 1, increment: 0 },
+  });
+  const offer = await send(guest, "join", code);
+  assert.equal(offer.status, 409);
+  assert.equal(hostEvents.length, 2);
+  await send(guest, "join", code, null, null, { acceptRev: 2 });
+  assert.equal(hostEvents.at(-1).side, 2);
+  assert.equal(hostEvents.at(-1).ready, true);
+  const disconnect = await send.subscribe(
+    { code, key: guest },
+    (room) => guestEvents.push(room),
+    () => ended.push("guest"),
+  );
+  assert.equal(guestEvents[0].side, 1);
+  assert.equal(guestEvents[0].rev, 3);
+  for (const [index, at] of [0, 11, 22, 99, 88, 77].entries()) {
+    const key = index < 3 ? guest : host;
+    const move = await send(key, "move", code, index + 3, at);
+    assert.equal(move.status, 200);
+  }
+  assert.equal(hostEvents.at(-1).rev, 9);
+  assert.equal(guestEvents.at(-1).game.turn, 1);
+  t.mock.timers.tick(59_999);
+  assert.equal(hostEvents.at(-1).rev, 9);
+  t.mock.timers.tick(1);
+  for (const events of [hostEvents, guestEvents]) {
+    assert.equal(events.at(-1).rev, 10);
+    assert.equal(events.at(-1).game.reason, "timeout");
+    assert.equal(events.at(-1).game.outcome, 2);
+    assert.deepEqual(events.at(-1).game.score, [0, 1]);
+  }
+  disconnect();
+  assert.equal((await send(host, "restart", code, 10)).status, 200);
+  assert.equal((await send(guest, "restart", code, 11)).status, 200);
+  await send.subscribe(
+    { code, key: guest },
+    (room) => guestEvents.push(room),
+    () => ended.push("second guest"),
+  );
+  assert.equal(guestEvents.at(-1).rev, 12);
+  assert.equal(guestEvents.at(-1).game.outcome, 0);
+  t.mock.timers.tick(60_000);
+  assert.equal(hostEvents.at(-1).rev, 12);
+  send.close();
+  assert.deepEqual(ended, ["host", "second guest"]);
 });
 
 test("timed lobby validates settings and admission, expires on sync after reconnect", async (t) => {

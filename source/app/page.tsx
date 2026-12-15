@@ -1,4 +1,5 @@
 import { isSnowSeason } from "../lib/season";
+import { subscribeToLobby } from "../lib/lobby-stream";
 import { useNotes } from "./use-notes";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
@@ -242,6 +243,14 @@ function ClockSettings({
 }
 
 type Offer = Control & { rev: number; second: boolean; code: string };
+type LobbySeat = { code: string; key: string; serverTime?: number };
+
+function syncClock(seat: LobbySeat, serverTime?: number) {
+  if (serverTime === undefined || serverTime <= (seat.serverTime ?? 0)) return;
+  seat.serverTime = serverTime;
+  serverOffset = serverTime - Date.now();
+}
+
 async function request(data: object): Promise<Room> {
   const abort = new AbortController();
   const id = setTimeout(() => abort.abort(), 9000);
@@ -257,12 +266,12 @@ async function request(data: object): Promise<Room> {
       current?: Room;
       offer?: Offer;
     };
-    if (result.serverTime) serverOffset = result.serverTime - Date.now();
     if (!response.ok)
       throw Object.assign(new Error(result.error || "Ошибка сервера"), {
         status: response.status,
         current: result.current,
         offer: result.offer,
+        serverTime: result.serverTime,
       });
     return result;
   } finally {
@@ -593,7 +602,8 @@ export default function GamePage() {
   const [failedBotGame, setFailedBotGame] = useState<Game | null>(null);
   const [botRetry, setBotRetry] = useState(0);
   const lock = useRef(false);
-  const seat = useRef("");
+  const seat = useRef<LobbySeat | null>(null);
+  const lobbyUpdates = useRef<ReturnType<typeof subscribeToLobby> | null>(null);
   const notice = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
@@ -601,6 +611,7 @@ export default function GamePage() {
   const last = useRef<Room | null>(null);
   const local = room?.code === "local";
   const botMatch = room?.code === "bot";
+  const lobby = seat.current?.code === room?.code ? seat.current : null;
   const g = room?.game;
   const viewSide = local ? 1 : (room?.side ?? 1);
   const notes = useNotes(room?.code, g?.round, g?.turn, room?.side);
@@ -626,6 +637,7 @@ export default function GamePage() {
     );
   }
   function home() {
+    seat.current = null;
     setPath("");
     setRoom(null);
     show(null);
@@ -635,10 +647,21 @@ export default function GamePage() {
     setManual("");
     setFailedBotGame(null);
   }
-  function update(r: Room) {
+  function update(r: Room, lobby: LobbySeat) {
+    if (seat.current !== lobby || r.code !== lobby.code) return;
+    syncClock(lobby, r.serverTime);
     setRoom((prev) =>
-      prev && prev.code === r.code && prev.rev < r.rev ? r : prev,
+      seat.current === lobby && prev?.code === r.code && prev.rev < r.rev
+        ? r
+        : prev,
     );
+  }
+  function leaveUnavailableLobby(lobby: LobbySeat, message: string) {
+    if (seat.current !== lobby) return;
+    home();
+    save("last", "");
+    setResume("");
+    notify(message);
   }
   async function enter(
     action: "create" | "join",
@@ -656,7 +679,9 @@ export default function GamePage() {
       const key = (value && read(prefix + value)) || crypto.randomUUID();
       if (value) save(prefix + value, key);
       const r = await request({ action, code: value, key, acceptRev });
-      seat.current = key;
+      const lobby = { code: r.code, key };
+      syncClock(lobby, r.serverTime);
+      seat.current = lobby;
       save(prefix + r.code, key);
       if (action === "create") save("host:" + r.code, "yes");
       try {
@@ -699,6 +724,7 @@ export default function GamePage() {
     }
   }
   function startLocal(saved = false) {
+    seat.current = null;
     let r: Room | undefined;
     if (saved) {
       try {
@@ -719,6 +745,7 @@ export default function GamePage() {
     show(null);
   }
   function startBot(side: Side) {
+    seat.current = null;
     setRoom({ game: initial(), side, ready: true, rev: 1, code: "bot" });
     setPath("");
     setOffline(false);
@@ -786,54 +813,26 @@ export default function GamePage() {
     };
   }, [botTurn, room, botRetry]);
   useEffect(() => {
-    if (!room || local || botMatch) return;
-    let active = true;
-    let timer: ReturnType<typeof setTimeout>;
-    let checking = false;
-    const id = room.code;
-    async function poll() {
-      if (!active || checking) return;
-      clearTimeout(timer);
-      checking = true;
-      try {
-        if (!document.hidden && !lock.current) {
-          const r = await request({
-            action: "sync",
-            code: id,
-            key: seat.current,
-          });
-          if (active) {
-            update(r);
-            setOffline(false);
-          }
-        }
-      } catch (e: any) {
-        if (!active) return;
-        if (e.status === 404 || e.status === 403) {
-          home();
-          save("last", "");
-          setResume("");
-          notify(e.message);
-          active = false;
-        } else setOffline(true);
-      } finally {
-        checking = false;
-        if (active) timer = setTimeout(poll, document.hidden ? 10000 : 1100);
-      }
-    }
-    const wake = () => {
-      if (!document.hidden) void poll();
-    };
-    timer = setTimeout(poll, 900);
-    document.addEventListener("visibilitychange", wake);
-    window.addEventListener("online", wake);
+    if (!lobby) return;
+    const subscription = subscribeToLobby(lobby.code, lobby.key, {
+      onRoom(r) {
+        if (seat.current !== lobby) return;
+        update(r, lobby);
+        setOffline(false);
+      },
+      onOffline() {
+        if (seat.current === lobby) setOffline(true);
+      },
+      onUnavailable(message) {
+        leaveUnavailableLobby(lobby, message);
+      },
+    });
+    lobbyUpdates.current = subscription;
     return () => {
-      active = false;
-      clearTimeout(timer);
-      document.removeEventListener("visibilitychange", wake);
-      window.removeEventListener("online", wake);
+      subscription.close();
+      lobbyUpdates.current = null;
     };
-  }, [room?.code]);
+  }, [lobby]);
   useEffect(() => {
     const prev = last.current;
     last.current = room;
@@ -922,6 +921,7 @@ export default function GamePage() {
       setRoom(next);
       return;
     }
+    if (!lobby) return;
     lock.current = true;
     setBusy(true);
     try {
@@ -936,15 +936,23 @@ export default function GamePage() {
         ...cmd,
         ...gift,
         code: room.code,
-        key: seat.current,
+        key: lobby.key,
         rev: room.rev,
       });
-      update(r);
-      setOffline(false);
+      update(r, lobby);
     } catch (e: any) {
-      if (e.current) update(e.current);
+      if (seat.current !== lobby) return;
+      if (e.status === 403 || e.status === 404) {
+        leaveUnavailableLobby(lobby, e.message);
+        return;
+      }
+      syncClock(lobby, e.serverTime);
+      if (e.current) update(e.current, lobby);
       notify(e.status ? e.message : "Связь прервалась. Обновляем поле…");
-      if (!e.status) setOffline(true);
+      if (!e.status) {
+        setOffline(true);
+        lobbyUpdates.current?.reconnect();
+      }
     } finally {
       lock.current = false;
       setBusy(false);

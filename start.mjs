@@ -8,7 +8,7 @@ import {
   botsAvailable,
   playBot,
 } from "./source/lib/release-bot.mjs";
-import { createLobbyHandler } from "./source/lib/lobbies.ts";
+import { createLobbies } from "./source/lib/lobbies.ts";
 
 const contentTypes = {
   ".css": "text/css; charset=utf-8",
@@ -44,7 +44,8 @@ db.exec(
     "utf8",
   ),
 );
-const postLobby = createLobbyHandler(db);
+const lobbies = createLobbies(db);
+const liveResponses = new Set();
 
 function sendJson(res, status, value) {
   res.writeHead(status, {
@@ -88,6 +89,44 @@ async function readJson(req, limit) {
   }
 }
 
+function sendEvent(res, chunk) {
+  if (!res.writableEnded && !res.destroyed && !res.write(chunk)) res.destroy();
+}
+
+async function openLobbyStream(req, res) {
+  const input = await readJson(req, 1024);
+  const subscription = await lobbies.subscribe(
+    input,
+    (room) => {
+      if (res.destroyed) return;
+      if (!res.headersSent) {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "private, no-store, no-transform",
+          "X-Accel-Buffering": "no",
+        });
+      }
+      sendEvent(res, `data: ${JSON.stringify(room)}\n\n`);
+    },
+    () => res.end(),
+  );
+  if (subscription instanceof Response) {
+    return res
+      .writeHead(subscription.status, Object.fromEntries(subscription.headers))
+      .end(await subscription.text());
+  }
+  if (res.destroyed || res.writableEnded) return subscription();
+  liveResponses.add(res);
+  res.once("close", () => {
+    liveResponses.delete(res);
+    subscription();
+  });
+}
+
+const heartbeat = setInterval(() => {
+  for (const res of liveResponses) sendEvent(res, ": keep-alive\n\n");
+}, 25_000).unref();
+
 const server = createServer(async (req, res) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   try {
@@ -102,7 +141,7 @@ const server = createServer(async (req, res) => {
 
     if (pathname === "/api/game") {
       if (method !== "POST") return allow(res, "POST");
-      const result = await postLobby(
+      const result = await lobbies.post(
         new Request("http://localhost/api/game", {
           method,
           headers: { "Content-Type": req.headers["content-type"] ?? "" },
@@ -112,6 +151,11 @@ const server = createServer(async (req, res) => {
       return res
         .writeHead(result.status, Object.fromEntries(result.headers))
         .end(await result.text());
+    }
+
+    if (pathname === "/api/game/stream") {
+      if (method !== "POST") return allow(res, "POST");
+      return await openLobbyStream(req, res);
     }
 
     if (pathname === "/api/bot") {
@@ -159,5 +203,9 @@ server.listen(port, host, () =>
   console.log(`Война вирусов запущена на ${host}:${server.address().port}`),
 );
 for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.once(signal, () => server.close(() => db.close()));
+  process.once(signal, () => {
+    clearInterval(heartbeat);
+    lobbies.close();
+    server.close(() => db.close());
+  });
 }
