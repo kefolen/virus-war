@@ -5,6 +5,8 @@ import {
   expired,
   makeClock,
   other,
+  ticking,
+  timeLeft,
   validControl,
   type Game,
   type Side,
@@ -17,8 +19,19 @@ type Entry = {
   guest: string | null;
   rev: number;
   state: string;
+  changed: number;
 };
 type StoredGame = Game & { hostSide?: Side };
+type Lobby = Omit<Entry, "state"> & { game: Game; hostSide: Side };
+type Subscriber = {
+  who: string;
+  send: (room: Room) => void;
+  end: () => void;
+};
+type LiveLobby = {
+  subscribers: Set<Subscriber>;
+  timer?: ReturnType<typeof setTimeout>;
+};
 const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const reply = (body: object, status = 200) =>
   Response.json(
@@ -27,6 +40,24 @@ const reply = (body: object, status = 200) =>
   );
 const fail = (error: string, status = 400) => reply({ error }, status);
 const lifetime = 7 * 24 * 3600 * 1000;
+
+function validKey(key: unknown): key is string {
+  return typeof key === "string" && /^[a-f0-9-]{36}$/.test(key);
+}
+
+function validCode(code: unknown): code is string {
+  return typeof code === "string" && /^[A-Z2-9]{6}$/.test(code);
+}
+
+function sideOf(lobby: Lobby, who: string): Side | 0 {
+  if (lobby.host === who) return lobby.hostSide;
+  return lobby.guest === who ? other(lobby.hostSide) : 0;
+}
+
+function snapshot(lobby: Lobby, side: Side): Room {
+  const { code, rev, game, guest } = lobby;
+  return { code, rev, game, side, ready: !!guest, serverTime: Date.now() };
+}
 
 async function digest(key: string) {
   const hash = await crypto.subtle.digest(
@@ -37,11 +68,134 @@ async function digest(key: string) {
     n.toString(16).padStart(2, "0"),
   ).join("");
 }
-export function createLobbyHandler(
+export function createLobbies(
   db: DatabaseSync,
   randomBytes = (bytes: Uint8Array) => crypto.getRandomValues(bytes),
 ) {
-  return async function post(req: Request) {
+  const liveLobbies = new Map<string, LiveLobby>();
+  const selectLobby = db.prepare(
+    "SELECT code,host,guest,rev,state,changed FROM rooms WHERE code=? AND changed>=?",
+  );
+  const updateLobby = db.prepare(
+    "UPDATE rooms SET state=?, rev=rev+1, changed=? WHERE code=? AND rev=?",
+  );
+  let closed = false;
+
+  function load(code: string, now: number): Lobby | undefined {
+    const row = selectLobby.get(code, now - lifetime) as Entry | undefined;
+    if (row) {
+      const { state, ...lobby } = row;
+      const { hostSide = 1, ...game }: StoredGame = JSON.parse(state);
+      return { ...lobby, hostSide, game };
+    }
+  }
+
+  function remove(live: LiveLobby, code: string, client: Subscriber) {
+    live.subscribers.delete(client);
+    if (!live.subscribers.size) {
+      clearTimeout(live.timer);
+      if (liveLobbies.get(code) === live) liveLobbies.delete(code);
+    }
+  }
+
+  function endLiveLobby(live: LiveLobby, code: string) {
+    clearTimeout(live.timer);
+    liveLobbies.delete(code);
+    for (const client of live.subscribers) client.end();
+    live.subscribers.clear();
+  }
+
+  function schedule(live: LiveLobby, lobby: Lobby) {
+    clearTimeout(live.timer);
+    const now = Date.now();
+    const untilExpiry = lobby.changed + lifetime - now + 1;
+    const delay = ticking(lobby.game)
+      ? Math.min(untilExpiry, timeLeft(lobby.game, lobby.game.turn, now))
+      : untilExpiry;
+    live.timer = setTimeout(
+      () => {
+        const now = Date.now();
+        const current = load(lobby.code, now);
+        if (!current) return endLiveLobby(live, lobby.code);
+        const end = expired(current.game, now);
+        if (end && save(current, end, now)) return;
+        schedule(live, current);
+      },
+      Math.max(delay, 1),
+    );
+    live.timer.unref?.();
+  }
+
+  function publish(lobby: Lobby) {
+    const live = liveLobbies.get(lobby.code);
+    if (!live) return;
+    schedule(live, lobby);
+    for (const client of live.subscribers) {
+      const side = sideOf(lobby, client.who);
+      if (side) client.send(snapshot(lobby, side));
+      else {
+        remove(live, lobby.code, client);
+        client.end();
+      }
+    }
+  }
+
+  function save(lobby: Lobby, game: Game, now: number) {
+    const result = updateLobby.run(
+      JSON.stringify({ ...game, hostSide: lobby.hostSide }),
+      now,
+      lobby.code,
+      lobby.rev,
+    );
+    if (!result.changes) return;
+    const next = { ...lobby, game, rev: lobby.rev + 1, changed: now };
+    publish(next);
+    return next;
+  }
+
+  async function subscribe(
+    input: { code?: unknown; key?: unknown } | null,
+    send: Subscriber["send"],
+    end: Subscriber["end"],
+  ) {
+    const { code, key } = input ?? {};
+    if (!validKey(key)) return fail("Вернитесь в меню и откройте лобби заново");
+    if (!validCode(code)) return fail("Проверьте код лобби");
+    const who = await digest(key);
+    if (closed) return fail("Сервер перезапускается. Попробуйте ещё раз.", 503);
+    const now = Date.now();
+    let lobby = load(code, now);
+    if (!lobby) return fail("Лобби не найдено. Проверьте код", 404);
+    let side = sideOf(lobby, who);
+    if (!side) return fail("У вас нет доступа к этому лобби", 403);
+
+    const expiredGame = expired(lobby.game, now);
+    if (expiredGame) {
+      const settled = save(lobby, expiredGame, now) ?? load(code, now);
+      if (!settled) return fail("Лобби не найдено. Проверьте код", 404);
+      lobby = settled;
+      side = sideOf(lobby, who);
+      if (!side) return fail("У вас нет доступа к этому лобби", 403);
+    }
+    // Registration and the initial snapshot are synchronous after authentication.
+    let live = liveLobbies.get(code);
+    if (!live) {
+      live = { subscribers: new Set() };
+      liveLobbies.set(code, live);
+    }
+    const client = { who, send, end };
+    live.subscribers.add(client);
+    schedule(live, lobby);
+    send(snapshot(lobby, side));
+    return () => remove(live, code, client);
+  }
+
+  function close() {
+    closed = true;
+    for (const [code, live] of liveLobbies) endLiveLobby(live, code);
+  }
+
+  async function post(req: Request) {
     if (
       req.headers.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase() !==
       "application/json"
@@ -56,8 +210,7 @@ export function createLobbyHandler(
       return fail("Не удалось прочитать запрос");
     }
     const { action, code, key, rev, at, control, acceptRev } = body ?? {};
-    if (typeof key !== "string" || !/^[a-f0-9-]{36}$/.test(key))
-      return fail("Вернитесь в меню и откройте лобби заново");
+    if (!validKey(key)) return fail("Вернитесь в меню и откройте лобби заново");
     const who = await digest(key);
     const now = Date.now();
     if (action === "create") {
@@ -86,24 +239,15 @@ export function createLobbyHandler(
       }
       return fail("Не удалось создать лобби. Попробуйте ещё раз", 503);
     }
-    if (typeof code !== "string" || !/^[A-Z2-9]{6}$/.test(code))
-      return fail("Проверьте код лобби");
+    if (!validCode(code)) return fail("Проверьте код лобби");
     // Compare-and-swap also serializes guest admission, settings and timeout
     // against concurrent commands. A failed write always re-reads the winner.
     for (let attempt = 0; attempt < 3; attempt++) {
-      const row = db
-        .prepare(
-          "SELECT code,host,guest,rev,state FROM rooms WHERE code=? AND changed>=?",
-        )
-        .get(code, now - lifetime) as Entry | undefined;
+      const row = load(code, now);
       if (!row) return fail("Лобби не найдено. Проверьте код", 404);
-      const { hostSide = 1, ...game }: StoredGame = JSON.parse(row.state);
+      const { game } = row;
       const isHost = row.host === who;
-      const side: Side | 0 = isHost
-        ? hostSide
-        : row.guest === who
-          ? other(hostSide)
-          : 0;
+      const side = sideOf(row, who);
       if (action === "join" && !side && !row.guest) {
         if (game.clock && acceptRev !== row.rev) {
           const { minutes, increment } = game.clock;
@@ -131,22 +275,18 @@ export function createLobbyHandler(
             row.rev,
           );
         if (!joined.changes) continue;
-        return reply({
-          code,
-          game,
-          side: other(assignedHostSide),
-          ready: true,
+        const admitted = {
+          ...row,
+          guest: who,
+          hostSide: assignedHostSide,
           rev: row.rev + 1,
-        } satisfies Room);
+          changed: start,
+        };
+        publish(admitted);
+        return reply(snapshot(admitted, other(assignedHostSide)));
       }
       if (!side) return fail("В этом лобби уже два игрока", 403);
-      const state: Room = {
-        code,
-        rev: row.rev,
-        side,
-        ready: !!row.guest,
-        game,
-      };
+      const state = snapshot(row, side);
       let next = expired(game, now);
       if (!next) {
         if (action === "sync" || action === "join") return reply(state);
@@ -184,14 +324,11 @@ export function createLobbyHandler(
           if (gift && next.clock) next.clock.beforeGifts ??= row.rev;
         }
       }
-      const result = db
-        .prepare(
-          "UPDATE rooms SET state=?, rev=rev+1, changed=? WHERE code=? AND rev=?",
-        )
-        .run(JSON.stringify({ ...next, hostSide }), now, code, row.rev);
-      if (result.changes)
-        return reply({ ...state, game: next, rev: row.rev + 1 });
+      const saved = save(row, next, now);
+      if (saved) return reply(snapshot(saved, side));
     }
     return fail("Позиция изменилась, повторите действие", 409);
-  };
+  }
+
+  return { post, subscribe, close };
 }
