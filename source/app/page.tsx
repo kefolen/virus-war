@@ -1,4 +1,11 @@
 import { isSnowSeason } from "../lib/season";
+import {
+  startBotRecording,
+  useBotRecording,
+  type BotEvent,
+  type BotKind,
+  type BotRecording,
+} from "./use-bot-recording";
 import { useNotes } from "./use-notes";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
@@ -61,6 +68,29 @@ type Popup =
   | "resign"
   | "bot"
   | null;
+type ClientRoom = Room & { recording?: BotRecording };
+const defaultBot = "cached-reach";
+const botOptions: Record<
+  BotKind,
+  { name: string; detail: string; budgetMs?: number }
+> = {
+  [defaultBot]: {
+    name: "Альфа-бета с кэшированием",
+    detail: "Основная версия",
+  },
+  "opening-exact-captures": {
+    name: "Точный первый контакт",
+    detail: "До 10 с на ход",
+  },
+  "opening-wide-combined": {
+    name: "Широкий дебют",
+    detail: "Обычно до 0,5 с · на сложном ходу до 2,5 с",
+  },
+  "alpha-beta": { name: "Альфа-бета", detail: "До 1 с на ход", budgetMs: 1000 },
+  hybrid: { name: "Гибрид", detail: "25 мс", budgetMs: 25 },
+  cnn: { name: "CNN", detail: "top-8", budgetMs: 25 },
+};
+const botKinds = Object.keys(botOptions) as BotKind[];
 type Sound = "tap" | "capture" | "start" | "result";
 let ctx: AudioContext | undefined;
 function play(kind: Sound = "tap") {
@@ -270,12 +300,23 @@ async function request(data: object): Promise<Room> {
   }
 }
 
-async function requestBotTurn(game: Game, signal: AbortSignal): Promise<Game> {
+async function requestBotTurn(
+  game: Game,
+  bot: BotKind,
+  signal: AbortSignal,
+): Promise<{ game: Game; events: BotEvent[] }> {
   const { board, turn, steps, passed } = game;
   const response = await fetch("/api/bot", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ bot: "cached-reach", board, turn, steps, passed }),
+    body: JSON.stringify({
+      bot,
+      board,
+      turn,
+      steps,
+      passed,
+      budgetMs: botOptions[bot].budgetMs,
+    }),
     signal,
   });
   if (!response.ok) throw Error("Bot request failed");
@@ -287,17 +328,19 @@ async function requestBotTurn(game: Game, signal: AbortSignal): Promise<Game> {
   )
     throw Error("Invalid bot turn");
   let next = game;
+  const events: BotEvent[] = [];
   for (const at of result.actions) {
     if (!Number.isInteger(at) || at < -1 || at >= 100)
       throw Error("Invalid bot action");
-    next = apply(
-      next,
-      turn,
-      at === -1 ? { action: "pass" } : { action: "move", at },
-    );
+    const event: BotEvent =
+      at === -1
+        ? { side: turn, action: "pass" }
+        : { side: turn, action: "move", at };
+    next = apply(next, turn, event);
+    events.push(event);
   }
   if (!next.outcome && next.turn === turn) throw Error("Incomplete bot turn");
-  return next;
+  return { game: next, events };
 }
 
 function Mascot({ side }: { side: Side }) {
@@ -353,12 +396,16 @@ function Modal({
   );
 }
 function BotSettings({
+  profiles,
   close,
   onStart,
 }: {
+  profiles: BotKind[];
   close: () => void;
-  onStart: (side: Side) => void;
+  onStart: (bot: BotKind, side: Side) => void;
 }) {
+  const preferredBot = profiles[0];
+  const [bot, setBot] = useState<BotKind>(preferredBot);
   const [side, setSide] = useState("1");
   return (
     <Modal title="Сыграть с ботом" close={close}>
@@ -366,6 +413,7 @@ function BotSettings({
         onSubmit={(e) => {
           e.preventDefault();
           onStart(
+            bot,
             side === "random"
               ? Math.random() < 0.5
                 ? 1
@@ -377,6 +425,27 @@ function BotSettings({
         }}
       >
         <fieldset className="botChoices">
+          <legend>Соперник</legend>
+          {profiles.map((kind) => (
+            <label
+              key={kind}
+              className={kind === preferredBot ? "featuredBot" : undefined}
+            >
+              <input
+                type="radio"
+                name="bot"
+                value={kind}
+                checked={bot === kind}
+                onChange={() => setBot(kind)}
+              />
+              <span>
+                {botOptions[kind].name}
+                <small>{botOptions[kind].detail}</small>
+              </span>
+            </label>
+          ))}
+        </fieldset>
+        <fieldset className="botChoices botColors">
           <legend>Ваш цвет</legend>
           {[
             ["1", "Крестики"],
@@ -574,7 +643,7 @@ function Background() {
 }
 
 export default function GamePage() {
-  const [room, setRoom] = useState<Room | null>(null);
+  const [room, setRoom] = useState<ClientRoom | null>(null);
   const [popup, open] = useState<Popup>(null);
   const [code, setCode] = useState("");
   const [offer, setOffer] = useState<Offer | null>(null);
@@ -589,7 +658,8 @@ export default function GamePage() {
   const [canShare, setCanShare] = useState(false);
   const [manual, setManual] = useState("");
   const [review, setReview] = useState(false);
-  const [botAvailable, setBotAvailable] = useState(false);
+  const [botProfiles, setBotProfiles] = useState<BotKind[]>([]);
+  const botsAvailable = botProfiles.length > 0;
   const [failedBotGame, setFailedBotGame] = useState<Game | null>(null);
   const [botRetry, setBotRetry] = useState(0);
   const lock = useRef(false);
@@ -601,12 +671,18 @@ export default function GamePage() {
   const last = useRef<Room | null>(null);
   const local = room?.code === "local";
   const botMatch = room?.code === "bot";
+  const bot = room?.recording?.bot ?? defaultBot;
   const g = room?.game;
   const viewSide = local ? 1 : (room?.side ?? 1);
   const notes = useNotes(room?.code, g?.round, g?.turn, room?.side);
   const mine = !!room && (local || room.side === room.game.turn);
   const botTurn = botMatch && !mine && !g?.outcome;
   const botFailed = botTurn && failedBotGame === g;
+  const { failed: recordingFailed, retry: retryRecording } = useBotRecording(
+    botsAvailable,
+    room?.recording,
+    !!g?.outcome,
+  );
   const notify = (s: string) => {
     clearTimeout(notice.current);
     setMessage(s);
@@ -718,8 +794,15 @@ export default function GamePage() {
     setReview(false);
     show(null);
   }
-  function startBot(side: Side) {
-    setRoom({ game: initial(), side, ready: true, rev: 1, code: "bot" });
+  function startBot(kind: BotKind, side: Side) {
+    setRoom({
+      game: initial(),
+      side,
+      ready: true,
+      rev: 1,
+      code: "bot",
+      recording: startBotRecording(kind, side),
+    });
     setPath("");
     setOffline(false);
     setReview(false);
@@ -756,23 +839,42 @@ export default function GamePage() {
           !response.headers.get("Content-Type")?.includes("application/json")
         )
           return;
-        const status = (await response.json()) as { available?: boolean };
-        if (status?.available === true && !controller.signal.aborted)
-          setBotAvailable(true);
+        const status = (await response.json()) as {
+          available?: boolean;
+          profiles?: unknown[];
+        };
+        if (status?.available !== true || controller.signal.aborted) return;
+        const profiles = status.profiles;
+        setBotProfiles(
+          Array.isArray(profiles)
+            ? botKinds.filter((kind) => profiles.includes(kind))
+            : [defaultBot],
+        );
       })
       .catch(() => {});
     return () => controller.abort();
   }, []);
   useEffect(() => {
-    if (!botTurn || !room) return;
+    if (!botTurn || !room?.recording) return;
+    const recording = room.recording;
     const controller = new AbortController();
     let active = true;
     const timeout = setTimeout(() => controller.abort(), 30_000);
-    void requestBotTurn(room.game, controller.signal)
-      .then((game) => {
+    void requestBotTurn(room.game, recording.bot, controller.signal)
+      .then(({ game, events }) => {
         if (active)
           setRoom((current) =>
-            current === room ? { ...room, game, rev: room.rev + 1 } : current,
+            current === room
+              ? {
+                  ...room,
+                  game,
+                  rev: room.rev + 1,
+                  recording: {
+                    ...recording,
+                    events: [...recording.events, ...events],
+                  },
+                }
+              : current,
           );
       })
       .catch(() => {
@@ -881,30 +983,43 @@ export default function GamePage() {
   async function act(cmd: Command) {
     if (!room || lock.current) return;
     show(null);
-    if (botMatch) {
+    if (botMatch && room.recording) {
+      const id = room.recording.id;
+      const recording =
+        cmd.action === "restart" ? startBotRecording(bot, room.side) : null;
       setRoom((current) => {
-        if (current?.code !== "bot" || current.game.round !== room.game.round)
-          return current;
-        if (cmd.action === "restart")
+        if (current?.recording?.id !== id) return current;
+        if (recording)
           return {
             ...current,
             rev: current.rev + 1,
             game: rematch(current.game),
+            recording,
           };
-        if (current.game.outcome) return current;
         if (
-          cmd.action === "resign" ||
-          (current === room &&
-            mine &&
-            ["move", "pass", "undo"].includes(cmd.action))
-        ) {
-          return {
-            ...current,
-            rev: current.rev + 1,
-            game: apply(current.game, current.side, cmd),
-          };
-        }
-        return current;
+          current.game.outcome ||
+          (cmd.action !== "resign" && (current !== room || !mine))
+        )
+          return current;
+        let event: BotEvent;
+        if (cmd.action === "move" && typeof cmd.at === "number")
+          event = { side: current.side, action: "move", at: cmd.at };
+        else if (
+          cmd.action === "pass" ||
+          cmd.action === "undo" ||
+          cmd.action === "resign"
+        )
+          event = { side: current.side, action: cmd.action };
+        else return current;
+        return {
+          ...current,
+          rev: current.rev + 1,
+          game: apply(current.game, current.side, event),
+          recording: {
+            ...current.recording,
+            events: [...current.recording.events, event],
+          },
+        };
       });
       return;
     }
@@ -1045,6 +1160,11 @@ export default function GamePage() {
       <span>Правила</span>
     </button>
   );
+  const retrySave = recordingFailed && (
+    <button className="plain retryBot" onClick={retryRecording}>
+      Повторить сохранение записи
+    </button>
+  );
 
   return (
     <main className={room?.ready ? "playing" : room ? "waiting" : "menu"}>
@@ -1106,7 +1226,7 @@ export default function GamePage() {
               <LogIn />
               Войти по коду
             </button>
-            {botAvailable && (
+            {botsAvailable && (
               <button
                 className="plain"
                 disabled={busy}
@@ -1115,6 +1235,11 @@ export default function GamePage() {
                 <Bot />
                 Сыграть с ботом
               </button>
+            )}
+            {botsAvailable && (
+              <a className="plain recordingLink" href="/recordings">
+                Записи партий
+              </a>
             )}
             <button
               className="plain"
@@ -1207,7 +1332,7 @@ export default function GamePage() {
                       : s === room.side
                         ? "Вы"
                         : botMatch
-                          ? "Бот"
+                          ? botOptions[bot].name
                           : "Соперник"}
                   </b>
                   <span>
@@ -1473,8 +1598,8 @@ export default function GamePage() {
           Восстанавливаем связь…
         </div>
       )}
-      {popup === "bot" && botAvailable && (
-        <BotSettings close={close} onStart={startBot} />
+      {popup === "bot" && botsAvailable && (
+        <BotSettings profiles={botProfiles} close={close} onStart={startBot} />
       )}
       {popup === "clock" && (
         <ClockSettings
@@ -1701,7 +1826,13 @@ export default function GamePage() {
           <button className="resume" onClick={home}>
             В меню
           </button>
+          {retrySave}
         </Modal>
+      )}
+      {recordingFailed && (!result || review || popup) && (
+        <div role="alert" className="toast">
+          {retrySave}
+        </div>
       )}
       {message && (
         <div role="status" className="toast">

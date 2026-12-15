@@ -446,6 +446,15 @@ h1:after {
 .actions .plain {
   margin-top: 0.45rem;
 }
+.recordingLink {
+  display: inline-flex;
+  align-items: center;
+  text-underline-offset: 4px;
+}
+.recordingLink:focus-visible {
+  outline: 3px solid #fff;
+  outline-offset: 4px;
+}
 .resume {
   font-size: 0.95rem;
   color: #dacbff;
@@ -617,8 +626,14 @@ dialog::backdrop {
   padding: 0;
   border: 0;
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.45rem;
+}
+.botChoices.botColors {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.botChoices .featuredBot {
+  grid-column: 1/-1;
 }
 .botChoices legend {
   padding: 0 0 0.45rem;
@@ -650,6 +665,10 @@ dialog::backdrop {
   background: #7260c346;
   font-size: 0.9rem;
   line-height: 1.2;
+}
+.botChoices small {
+  font-size: 0.76rem;
+  color: #dacbff;
 }
 .botChoices input:checked + span {
   color: var(--gold);

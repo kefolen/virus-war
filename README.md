@@ -33,6 +33,12 @@ cloudflared tunnel --url http://127.0.0.1:3000
 
 ## Разработка
 
+В этой ветке партии с ботами сохраняются в `runs/web-games/`. На странице «Записи партий» можно посмотреть список и скачать ход партии в JSON, включая пропуски, отмены и сдачу. Переменная `VIRUS_WAR_RECORDINGS_DIR` меняет папку записи.
+
+Для прежних ботов задайте `VIRUS_WAR_LEGACY_BOTS=1`. На Windows их режимы становятся доступны, если есть Python с NumPy и PyTorch, совместимая DLL и контрольная точка CNN. Задайте пути через `VIRUS_WAR_PYTHON`, `VIRUS_WAR_BOT_LIBRARY` и `VIRUS_WAR_CNN_CHECKPOINT`, либо оставьте локальные пути в `runs/`.
+
+Для симуляций соберите WebAssembly командой `powershell -File source/native/build-wasm.ps1` на Windows с Clang и LLD. Она сохранит модуль в `.local/bin/virus-war.wasm`. Команда `npm run test:headless` проверит модуль, а `node source/scripts/self-play.mjs --games 10000` запустит партии без браузера.
+
 ```sh
 npm test
 npm run typecheck

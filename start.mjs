@@ -3,12 +3,21 @@ import { createServer } from "node:http";
 import { dirname, extname, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import * as releaseBot from "./source/lib/release-bot.mjs";
 import {
-  botPosition,
-  botsAvailable,
-  playBot,
-} from "./source/lib/release-bot.mjs";
+  listBotRecordings,
+  readBotRecording,
+  saveBotRecording,
+} from "./source/lib/bot-recordings.mjs";
 import { createLobbyHandler } from "./source/lib/lobbies.ts";
+import { recordingsPage } from "./source/lib/recordings-page.mjs";
+
+const legacyBots =
+  process.env.VIRUS_WAR_LEGACY_BOTS === "1"
+    ? await import("./source/lib/local-bots.mjs")
+    : null;
+const recordingsPath = "/api/bot/recordings";
+const recordingsDirectory = process.env.VIRUS_WAR_RECORDINGS_DIR || undefined;
 
 const contentTypes = {
   ".css": "text/css; charset=utf-8",
@@ -88,6 +97,27 @@ async function readJson(req, limit) {
   }
 }
 
+async function handleRecordings(req, res, pathname) {
+  if (pathname === recordingsPath) {
+    if (req.method === "GET") {
+      return sendJson(res, 200, {
+        recordings: listBotRecordings(recordingsDirectory),
+      });
+    }
+    if (req.method !== "POST") return allow(res, "GET, POST");
+    const input = await readJson(req, 64 * 1024);
+    return sendJson(res, 200, {
+      recording: saveBotRecording(input, recordingsDirectory),
+    });
+  }
+
+  if (req.method !== "GET") return allow(res, "GET");
+  const id = pathname.slice(recordingsPath.length + 1);
+  const recording = readBotRecording(id, recordingsDirectory);
+  if (!recording) return sendJson(res, 404, { error: "Запись не найдена." });
+  return sendJson(res, 200, recording);
+}
+
 const server = createServer(async (req, res) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   try {
@@ -114,15 +144,49 @@ const server = createServer(async (req, res) => {
         .end(await result.text());
     }
 
+    if (
+      pathname === recordingsPath ||
+      pathname.startsWith(recordingsPath + "/")
+    ) {
+      return await handleRecordings(req, res, pathname);
+    }
+
+    if (pathname === "/recordings") {
+      if (method !== "GET" && method !== "HEAD") return allow(res, "GET, HEAD");
+      const body =
+        method === "GET"
+          ? recordingsPage(
+              listBotRecordings(recordingsDirectory),
+              recordingsPath,
+            )
+          : undefined;
+      return res
+        .writeHead(200, {
+          "Content-Type": contentTypes[".html"],
+          "Cache-Control": "no-store",
+        })
+        .end(body);
+    }
+
     if (pathname === "/api/bot") {
-      if (method === "GET")
-        return sendJson(res, 200, { available: botsAvailable() });
+      if (method === "GET") {
+        const profiles = releaseBot.availableBotProfiles();
+        if (legacyBots)
+          profiles.push(...(await legacyBots.availableBotProfiles()));
+        return sendJson(res, 200, { available: profiles.length > 0, profiles });
+      }
       if (method !== "POST") return allow(res, "GET, POST");
-      const position = botPosition(await readJson(req));
+      const input = await readJson(req);
+      const bot =
+        input?.bot === releaseBot.BOT_PROFILE ? releaseBot : legacyBots;
+      const position = bot?.botPosition(input);
       if (!position)
         return sendJson(res, 400, { error: "Некорректная позиция." });
       try {
-        return sendJson(res, 200, { actions: await playBot(position) });
+        if (!bot.botsAvailable()) {
+          return sendJson(res, 503, { error: "Файлы бота не найдены." });
+        }
+        return sendJson(res, 200, { actions: await bot.playBot(position) });
       } catch (error) {
         console.error("Ошибка бота:", error.message);
         return sendJson(res, 503, {
@@ -159,5 +223,8 @@ server.listen(port, host, () =>
   console.log(`Война вирусов запущена на ${host}:${server.address().port}`),
 );
 for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.once(signal, () => server.close(() => db.close()));
+  process.once(signal, () => {
+    legacyBots?.closeBots();
+    server.close(() => db.close());
+  });
 }

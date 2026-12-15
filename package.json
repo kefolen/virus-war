@@ -11,6 +11,7 @@
     "build:bot": "node source/scripts/build-bot.mjs",
     "start": "node start.mjs",
     "test": "node --test source/tests/*.test.mjs",
+    "test:headless": "node --test source/tests/headless.mjs",
     "typecheck": "tsc --noEmit",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
