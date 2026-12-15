@@ -23,13 +23,32 @@ npm start
 
 ## Игра по ссылке
 
-Для постоянного адреса разверните ветку `main` как Docker Web Service на Render. В репозитории готовы `Dockerfile` и Blueprint `render.yaml`. Развёртывание собирает интерфейс и C++-бота. Бесплатный инстанс засыпает после 15 минут без запросов, поэтому первое открытие может занять около минуты. При перезапуске бесплатного инстанса открытые лобби теряются. [Render Blueprint](https://render.com/docs/infrastructure-as-code) · [Ограничения бесплатного тарифа](https://render.com/docs/free)
+### ngrok
 
-Для разовой игры можно оставить локальный сервер включённым и открыть временный HTTPS-адрес через Cloudflare Quick Tunnel. Передайте другу адрес туннеля, затем отправьте приглашение из игры. [Установка cloudflared и Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/)
+Установите ngrok и один раз добавьте токен из своего аккаунта. Если скачали ZIP, замените `ngrok` в командах на путь к распакованному `ngrok.exe`. [Загрузка для Windows](https://ngrok.com/download/windows) · [Токен аккаунта](https://dashboard.ngrok.com/get-started/your-authtoken)
 
-```sh
-cloudflared tunnel --url http://127.0.0.1:3000
+```powershell
+ngrok config add-authtoken "ВАШ_ТОКЕН"
 ```
+
+После сборки запустите игру в PowerShell. Если порт `3000` занят, выберите другой свободный порт, например `3002`.
+
+```powershell
+$env:PORT = '3002'
+npm start
+```
+
+Во втором окне PowerShell запустите туннель на тот же порт.
+
+```powershell
+ngrok http http://127.0.0.1:3002
+```
+
+Откройте HTTPS-адрес из строки `Forwarding`, создайте лобби и отправьте другу приглашение из игры. Бесплатный домен закреплён за аккаунтом и используется повторно при запуске ngrok. Если браузер показывает страницу ngrok, нажмите «Visit». Игра доступна, пока работают локальный сервер и туннель. [Бесплатный домен и страница ngrok](https://ngrok.com/docs/pricing-limits/free-plan-limits)
+
+### Render
+
+Чтобы игра была доступна с выключенным компьютером, разверните ветку `main` как Docker Web Service на Render. В репозитории готовы `Dockerfile` и Blueprint `render.yaml`. Развёртывание собирает интерфейс и C++-бота. Бесплатный инстанс засыпает после 15 минут без запросов, поэтому первое открытие может занять около минуты. При перезапуске бесплатного инстанса открытые лобби теряются. [Render Blueprint](https://render.com/docs/infrastructure-as-code) · [Ограничения бесплатного тарифа](https://render.com/docs/free)
 
 ## Разработка
 
