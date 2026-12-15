@@ -501,20 +501,24 @@ function Rules() {
   );
 }
 
-function Series({ game }: { game: Game }) {
+function Series({ game, humanSide }: { game: Game; humanSide?: Side }) {
   const [x, o] = seriesScore(game);
+  const [first, second] = humanSide === 2 ? [o, x] : [x, o];
+  const labels = humanSide
+    ? `Вы ${first}, бот ${second}`
+    : `Крестики ${x}, нолики ${o}`;
   return (
     <span
       className="series"
       role="status"
-      aria-label={"Счёт серии. Крестики " + x + ", нолики " + o}
+      aria-label={`Счёт серии. ${labels}`}
       title="Счёт серии"
     >
-      <Mark side={1} />
-      <span className="points">
-        <b>{scoreText(x)}</b>:<b>{scoreText(o)}</b>
+      {humanSide ? "Вы" : <Mark side={1} />}
+      <span className={humanSide ? undefined : "points"}>
+        <b>{scoreText(first)}</b>:<b>{scoreText(second)}</b>
       </span>
-      <Mark side={2} />
+      {humanSide ? "Бот" : <Mark side={2} />}
     </span>
   );
 }
@@ -613,6 +617,7 @@ export default function GamePage() {
   const last = useRef<Room | null>(null);
   const local = room?.code === "local";
   const botMatch = room?.code === "bot";
+  const botPlayerSide = botMatch ? room.side : undefined;
   const lobby = seat.current?.code === room?.code ? seat.current : null;
   const g = room?.game;
   const viewSide = local ? 1 : (room?.side ?? 1);
@@ -897,13 +902,19 @@ export default function GamePage() {
       setRoom((current) => {
         if (current?.code !== "bot" || current.game.round !== room.game.round)
           return current;
-        if (restart)
+        if (restart) {
+          const game = rematch(current.game);
+          if (side !== current.side) {
+            const [x, o] = seriesScore(game);
+            game.score = [o, x];
+          }
           return {
             ...current,
             side,
             rev: current.rev + 1,
-            game: rematch(current.game),
+            game,
           };
+        }
         if (current.game.outcome) return current;
         if (
           cmd.action === "resign" ||
@@ -1092,7 +1103,9 @@ export default function GamePage() {
                   ? "На одном экране"
                   : "Лобби " + room.code}
             </span>
-            {room.ready && <Series game={room.game} />}
+            {room.ready && (
+              <Series game={room.game} humanSide={botPlayerSide} />
+            )}
           </div>
         )}
         <nav>
@@ -1707,7 +1720,7 @@ export default function GamePage() {
           <p>{explanation}</p>
           <div className="finalScore">
             <span>Счёт серии</span>
-            <Series game={g!} />
+            <Series game={g!} humanSide={botPlayerSide} />
           </div>
           <button
             className="btn primary"
