@@ -1,0 +1,163 @@
+import { mkdirSync, readFileSync, readdirSync } from "node:fs";
+import { createServer } from "node:http";
+import { dirname, extname, relative, resolve, sep } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import {
+  botPosition,
+  botsAvailable,
+  playBot,
+} from "./source/lib/release-bot.mjs";
+import { createLobbyHandler } from "./source/lib/lobbies.ts";
+
+const contentTypes = {
+  ".css": "text/css; charset=utf-8",
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".png": "image/png",
+  ".svg": "image/svg+xml",
+  ".txt": "text/plain; charset=utf-8",
+  ".woff2": "font/woff2",
+};
+
+const dist = fileURLToPath(new URL("./dist/", import.meta.url));
+const assets = new Map();
+for (const entry of readdirSync(dist, {
+  recursive: true,
+  withFileTypes: true,
+})) {
+  const type = contentTypes[extname(entry.name)];
+  if (!entry.isFile() || !type) continue;
+  const path = resolve(entry.parentPath, entry.name);
+  const url = "/" + relative(dist, path).split(sep).join("/");
+  assets.set(url, { type, body: readFileSync(path) });
+}
+
+const database =
+  process.env.VIRUS_WAR_DB ??
+  fileURLToPath(new URL("./.local/rooms.sqlite", import.meta.url));
+if (database !== ":memory:") mkdirSync(dirname(database), { recursive: true });
+const db = new DatabaseSync(database);
+db.exec(
+  readFileSync(
+    new URL("./source/drizzle/0000_lobbies.sql", import.meta.url),
+    "utf8",
+  ),
+);
+const postLobby = createLobbyHandler(db);
+
+function sendJson(res, status, value) {
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
+  res.end(JSON.stringify(value));
+}
+
+function allow(res, methods) {
+  res.writeHead(405, { Allow: methods }).end();
+}
+
+async function readBody(req, limit = 4096) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > limit)
+      throw Object.assign(new Error("Слишком большой запрос."), {
+        status: 413,
+      });
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+async function readJson(req, limit) {
+  const mediaType = req.headers["content-type"]
+    ?.split(";", 1)[0]
+    .trim()
+    .toLowerCase();
+  if (mediaType !== "application/json") {
+    throw Object.assign(new Error("Ожидается JSON."), { status: 415 });
+  }
+  const body = await readBody(req, limit);
+  try {
+    return JSON.parse(body.toString("utf8"));
+  } catch {
+    throw Object.assign(new Error("Некорректный запрос."), { status: 400 });
+  }
+}
+
+const server = createServer(async (req, res) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  try {
+    const { pathname } = new URL(req.url, "http://localhost");
+    const { method } = req;
+    if (pathname === "/healthz") {
+      if (method !== "GET" && method !== "HEAD") return allow(res, "GET, HEAD");
+      return res
+        .writeHead(200, { "Content-Type": "text/plain; charset=utf-8" })
+        .end("ok\n");
+    }
+
+    if (pathname === "/api/game") {
+      if (method !== "POST") return allow(res, "POST");
+      const result = await postLobby(
+        new Request("http://localhost/api/game", {
+          method,
+          headers: { "Content-Type": req.headers["content-type"] ?? "" },
+          body: await readBody(req),
+        }),
+      );
+      return res
+        .writeHead(result.status, Object.fromEntries(result.headers))
+        .end(await result.text());
+    }
+
+    if (pathname === "/api/bot") {
+      if (method === "GET")
+        return sendJson(res, 200, { available: botsAvailable() });
+      if (method !== "POST") return allow(res, "GET, POST");
+      const position = botPosition(await readJson(req));
+      if (!position)
+        return sendJson(res, 400, { error: "Некорректная позиция." });
+      try {
+        return sendJson(res, 200, { actions: await playBot(position) });
+      } catch (error) {
+        console.error("Ошибка бота:", error.message);
+        return sendJson(res, 503, {
+          error: "Бот не смог сделать ход. Попробуйте ещё раз.",
+        });
+      }
+    }
+
+    const asset = assets.get(pathname === "/" ? "/index.html" : pathname);
+    if (!asset) return res.writeHead(404).end();
+    if (method !== "GET" && method !== "HEAD") return allow(res, "GET, HEAD");
+    return res
+      .writeHead(200, {
+        "Content-Type": asset.type,
+        "Content-Length": asset.body.length,
+        "Cache-Control": pathname.startsWith("/assets/")
+          ? "public, max-age=31536000, immutable"
+          : "no-cache",
+      })
+      .end(method === "HEAD" ? undefined : asset.body);
+  } catch (error) {
+    if (error.status) {
+      res.setHeader("Connection", "close");
+      return sendJson(res, error.status, { error: error.message });
+    }
+    console.error("Ошибка сервера:", error);
+    sendJson(res, 500, { error: "Ошибка сервера." });
+  }
+});
+
+const port = Number(process.env.PORT ?? 3000);
+const host = process.env.HOST ?? "127.0.0.1";
+server.listen(port, host, () =>
+  console.log(`Война вирусов запущена на ${host}:${server.address().port}`),
+);
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.once(signal, () => server.close(() => db.close()));
+}

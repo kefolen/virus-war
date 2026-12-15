@@ -1,0 +1,43 @@
+# Local builds, dependencies and tools
+node_modules/
+/dist/
+/.local/
+.DS_Store
+Thumbs.db
+*.log
+*.tsbuildinfo
+
+# Secrets and local data
+.env
+.env.*
+.dev.vars*
+*.pem
+*.key
+*.sqlite*
+*.db
+*.db-shm
+*.db-wal
+/runs/
+/recordings/
+*.json
+*.jsonl
+*.ndjson
+!/package.json
+!/package-lock.json
+!/tsconfig.json
+
+# Native and training output
+__pycache__/
+*.pyc
+*.obj
+*.o
+*.exe
+*.dll
+*.so
+*.dylib
+*.lib
+*.pdb
+*.pt
+*.pth
+*.npz
+*.npy
