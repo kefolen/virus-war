@@ -361,37 +361,39 @@ function Modal({
     </dialog>
   );
 }
+type BotSideChoice = Side | "random";
+type ClientRoom = Room & { botSideChoice?: BotSideChoice };
+
+function chooseBotSide(choice: BotSideChoice): Side {
+  if (choice === "random") return Math.random() < 0.5 ? 1 : 2;
+  return choice;
+}
+
 function BotSettings({
   close,
   onStart,
 }: {
   close: () => void;
-  onStart: (side: Side) => void;
+  onStart: (choice: BotSideChoice) => void;
 }) {
-  const [side, setSide] = useState("1");
+  const [side, setSide] = useState<BotSideChoice>(1);
   return (
     <Modal title="Сыграть с ботом" close={close}>
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          onStart(
-            side === "random"
-              ? Math.random() < 0.5
-                ? 1
-                : 2
-              : side === "1"
-                ? 1
-                : 2,
-          );
+          onStart(side);
         }}
       >
         <fieldset className="botChoices">
           <legend>Ваш цвет</legend>
-          {[
-            ["1", "Крестики"],
-            ["2", "Нолики"],
-            ["random", "Случайно"],
-          ].map(([value, label]) => (
+          {(
+            [
+              [1, "Крестики"],
+              [2, "Нолики"],
+              ["random", "Случайно"],
+            ] as const
+          ).map(([value, label]) => (
             <label key={value}>
               <input
                 type="radio"
@@ -583,7 +585,7 @@ function Background() {
 }
 
 export default function GamePage() {
-  const [room, setRoom] = useState<Room | null>(null);
+  const [room, setRoom] = useState<ClientRoom | null>(null);
   const [popup, open] = useState<Popup>(null);
   const [code, setCode] = useState("");
   const [offer, setOffer] = useState<Offer | null>(null);
@@ -744,9 +746,16 @@ export default function GamePage() {
     setReview(false);
     show(null);
   }
-  function startBot(side: Side) {
+  function startBot(choice: BotSideChoice) {
     seat.current = null;
-    setRoom({ game: initial(), side, ready: true, rev: 1, code: "bot" });
+    setRoom({
+      game: initial(),
+      side: chooseBotSide(choice),
+      ready: true,
+      rev: 1,
+      code: "bot",
+      botSideChoice: choice,
+    });
     setPath("");
     setOffline(false);
     setReview(false);
@@ -881,12 +890,17 @@ export default function GamePage() {
     if (!room || lock.current) return;
     show(null);
     if (botMatch) {
+      const restart = cmd.action === "restart";
+      const side = restart
+        ? chooseBotSide(room.botSideChoice ?? room.side)
+        : room.side;
       setRoom((current) => {
         if (current?.code !== "bot" || current.game.round !== room.game.round)
           return current;
-        if (cmd.action === "restart")
+        if (restart)
           return {
             ...current,
+            side,
             rev: current.rev + 1,
             game: rematch(current.game),
           };
