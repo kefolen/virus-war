@@ -3,8 +3,10 @@ import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { apply, initial } from "./game.ts";
+import { searchMcts } from "./mcts-session.mjs";
 
-export const BOT_PROFILE = "cached-reach";
+const cachedProfile = "cached-reach";
+export const BOT_PROFILE = "mcts";
 
 const root = new URL("../../", import.meta.url);
 const binaryName =
@@ -28,7 +30,7 @@ export function botPosition(input) {
   if (!input || typeof input !== "object") return null;
   const { bot, board, turn, steps, passed } = input;
   if (
-    bot !== BOT_PROFILE ||
+    ![cachedProfile, BOT_PROFILE].includes(bot) ||
     !Array.isArray(board) ||
     board.length !== 100 ||
     ![1, 2].includes(turn) ||
@@ -42,6 +44,40 @@ export function botPosition(input) {
     if (!Number.isInteger(cell) || cell < -2 || cell > 2) return null;
   }
   return { bot, board, turn, steps, passed };
+}
+
+export function mctsRequest(input, position) {
+  const { command, sessionId, revision, prefix } = input;
+  if (
+    (command !== "choose" && command !== "ponder") ||
+    typeof sessionId !== "string" ||
+    !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(sessionId) ||
+    !Number.isSafeInteger(revision) ||
+    revision < 1 ||
+    position.steps !== 0 ||
+    !Array.isArray(prefix) ||
+    prefix.length > (command === "choose" ? 0 : 2)
+  )
+    return null;
+
+  const { board, turn, passed } = position;
+  let game = { ...initial(1, turn), board, passed };
+  try {
+    for (const at of prefix) {
+      if (!Number.isInteger(at) || at < 0 || at >= 100) return null;
+      game = apply(game, turn, { action: "move", at }, 0);
+      if (game.outcome || game.turn !== turn) return null;
+    }
+  } catch {
+    return null;
+  }
+  return { command, sessionId, revision, prefix, position };
+}
+
+export async function playMcts(request, signal) {
+  const result = await searchMcts(request, executable, signal);
+  if (request.command === "choose" && result !== undefined)
+    return verifyTurn(request.position, result);
 }
 
 function verifyTurn(position, actions) {

@@ -279,14 +279,49 @@ async function request(data: object): Promise<Room> {
   }
 }
 
-async function requestBotTurn(game: Game, signal: AbortSignal): Promise<Game> {
-  const { board, turn, steps, passed } = game;
-  const response = await fetch("/api/bot", {
+function requestBot(
+  game: Game,
+  sessionId: string,
+  revision: number,
+  command: "choose" | "ponder",
+  signal: AbortSignal,
+) {
+  const prefix = command === "ponder" ? game.moves : [];
+  let start = game;
+  for (const _ of prefix) start = apply(start, start.turn, { action: "undo" });
+  const { board, turn, steps, passed } = start;
+  return fetch("/api/bot", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ bot: "cached-reach", board, turn, steps, passed }),
+    body: JSON.stringify({
+      bot: "mcts",
+      command,
+      sessionId,
+      revision,
+      prefix,
+      board,
+      turn,
+      steps,
+      passed,
+    }),
     signal,
   });
+}
+
+async function requestBotTurn(
+  game: Game,
+  sessionId: string,
+  revision: number,
+  signal: AbortSignal,
+): Promise<Game> {
+  const { turn, steps } = game;
+  const response = await requestBot(
+    game,
+    sessionId,
+    revision,
+    "choose",
+    signal,
+  );
   if (!response.ok) throw Error("Bot request failed");
   const result = (await response.json()) as { actions?: unknown };
   if (
@@ -362,7 +397,10 @@ function Modal({
   );
 }
 type BotSideChoice = Side | "random";
-type ClientRoom = Room & { botSideChoice?: BotSideChoice };
+type ClientRoom = Room & {
+  botSideChoice?: BotSideChoice;
+  botSessionId?: string;
+};
 
 function chooseBotSide(choice: BotSideChoice): Side {
   if (choice === "random") return Math.random() < 0.5 ? 1 : 2;
@@ -378,7 +416,7 @@ function BotSettings({
 }) {
   const [side, setSide] = useState<BotSideChoice>(1);
   return (
-    <Modal title="Сыграть с ботом" close={close}>
+    <Modal title="Сыграть с MCTS" close={close}>
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -760,6 +798,7 @@ export default function GamePage() {
       rev: 1,
       code: "bot",
       botSideChoice: choice,
+      botSessionId: crypto.randomUUID(),
     });
     setPath("");
     setOffline(false);
@@ -805,11 +844,16 @@ export default function GamePage() {
     return () => controller.abort();
   }, []);
   useEffect(() => {
-    if (!botTurn || !room) return;
+    if (!botTurn || !room?.botSessionId) return;
     const controller = new AbortController();
     let active = true;
     const timeout = setTimeout(() => controller.abort(), 30_000);
-    void requestBotTurn(room.game, controller.signal)
+    void requestBotTurn(
+      room.game,
+      room.botSessionId,
+      room.rev,
+      controller.signal,
+    )
       .then((game) => {
         if (active)
           setRoom((current) =>
@@ -826,6 +870,18 @@ export default function GamePage() {
       controller.abort();
     };
   }, [botTurn, room, botRetry]);
+  useEffect(() => {
+    if (!room?.botSessionId || botTurn || room.game.outcome) return;
+    const controller = new AbortController();
+    void requestBot(
+      room.game,
+      room.botSessionId,
+      room.rev,
+      "ponder",
+      controller.signal,
+    ).catch(() => {});
+    return () => controller.abort();
+  }, [botTurn, room]);
   useEffect(() => {
     if (!lobby) return;
     const subscription = subscribeToLobby(lobby.code, lobby.key, {
@@ -899,6 +955,7 @@ export default function GamePage() {
       const side = restart
         ? chooseBotSide(room.botSideChoice ?? room.side)
         : room.side;
+      const sessionId = restart ? crypto.randomUUID() : room.botSessionId;
       setRoom((current) => {
         if (current?.code !== "bot" || current.game.round !== room.game.round)
           return current;
@@ -911,6 +968,7 @@ export default function GamePage() {
           return {
             ...current,
             side,
+            botSessionId: sessionId,
             rev: current.rev + 1,
             game,
           };
@@ -1098,7 +1156,7 @@ export default function GamePage() {
           <div className="roomName">
             <span className="roomCaption">
               {botMatch
-                ? "Игра с ботом"
+                ? "Игра с MCTS"
                 : local
                   ? "На одном экране"
                   : "Лобби " + room.code}
@@ -1148,7 +1206,7 @@ export default function GamePage() {
                 onClick={() => show("bot")}
               >
                 <Bot />
-                Сыграть с ботом
+                Сыграть с MCTS
               </button>
             )}
             <button

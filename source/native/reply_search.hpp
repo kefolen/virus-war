@@ -53,9 +53,11 @@ inline constexpr double infinity = std::numeric_limits<double>::infinity();
 
 struct Key {
     std::array<std::uint64_t, 8> boards;
-    unsigned state;
+    std::uint64_t hash;
 
-    bool operator==(const Key&) const = default;
+    bool operator==(const Key& other) const {
+        return hash == other.hash && boards == other.boards;
+    }
 };
 
 inline Key key(const Game& position) {
@@ -63,23 +65,22 @@ inline Key key(const Game& position) {
     const auto o_live = position.live_cells(2);
     const auto x_captured = position.captured_cells(1);
     const auto o_captured = position.captured_cells(2);
+    // Put the seven state bits in the unused tail of the last mask. A key
+    // still fits in nine words, including the cached hash.
+    static_assert(cell_count > 64 && cell_count + 7 <= 128);
+    const auto state = std::uint64_t{position.position_state()} << (cell_count - 64);
     return {{x_live.low, x_live.high, o_live.low, o_live.high,
-             x_captured.low, x_captured.high, o_captured.low, o_captured.high},
-            static_cast<unsigned>(position.turn() + 4 * position.steps() +
-                                  16 * position.outcome() + 64 * position.passed())};
+             x_captured.low, x_captured.high, o_captured.low, o_captured.high | state},
+            position.position_hash()};
 }
 
 inline std::uint64_t mix(std::uint64_t value) {
-    value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
-    return value ^ (value >> 31);
+    return detail::position_hash_mix(value);
 }
 
 struct KeyHash {
     std::uint64_t operator()(const Key& item) const {
-        auto hash = mix(item.state);
-        for (auto word : item.boards) hash = std::rotl(hash, 13) ^ mix(word);
-        return mix(hash);
+        return item.hash;
     }
 };
 

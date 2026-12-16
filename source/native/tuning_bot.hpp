@@ -23,6 +23,8 @@ struct Weights {
     double frontier_growth = 0;
     bool reuse_current_reach = false;
     bool joint_anchor_safety = false;
+    double (*completed_turn_adjustment)(const Game&, int side, detail::Bits own_active,
+                                        detail::Bits enemy_active) = nullptr;
 };
 
 namespace detail_eval {
@@ -316,6 +318,10 @@ inline double evaluate(const Game& position, int side, const Weights& weights) {
                 value += phase * weights.early_active_component * (own_component - enemy_component);
             }
         }
+    }
+
+    if (!position.steps() && weights.completed_turn_adjustment) {
+        value += weights.completed_turn_adjustment(position, side, own_active, enemy_active);
     }
     // The owner of a permanently protected mark can avoid elimination by
     // passing until the opponent runs out of board actions or accepts a draw.

@@ -20,6 +20,21 @@ namespace detail {
 using Word = unsigned long long;
 static_assert(sizeof(Word) == 8);
 
+#ifndef __wasm__
+inline constexpr int position_hash_words = 8;
+inline constexpr int position_hash_rotation = 13;
+
+constexpr Word position_hash_mix(Word value) {
+    value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
+    return value ^ (value >> 31);
+}
+
+constexpr Word position_hash_word(Word mixed, int index) {
+    return std::rotl(mixed, position_hash_rotation * (position_hash_words - 1 - index));
+}
+#endif
+
 struct Bits {
     Word low = 0;
     Word high = 0;
@@ -126,6 +141,9 @@ public:
             if (value > 0) next.live_[value - 1] |= bit;
             else next.captured_[-value - 1] |= bit;
         }
+#ifndef __wasm__
+        next.rebuild_board_hash();
+#endif
         next.rebuild_targets();
         *this = next;
         return true;
@@ -141,6 +159,18 @@ public:
     // These caches describe the current player's reach and legal actions.
     detail::Bits reached_cells() const { return reached_; }
     detail::Bits legal_targets() const { return targets_; }
+
+#ifndef __wasm__
+    unsigned position_state() const {
+        return static_cast<unsigned>(turn() + 4 * steps() + 16 * outcome() + 64 * passed());
+    }
+
+    detail::Word position_hash() const {
+        using namespace detail;
+        const auto state = std::rotl(position_hash_mix(position_state()), position_hash_rotation * position_hash_words);
+        return position_hash_mix(state ^ board_hash_);
+    }
+#endif
 
     int cell_at(int cell) const {
         if (cell < 0 || cell >= cell_count) return 0;
@@ -175,9 +205,16 @@ public:
         const int opponent = 1 - side_;
         const bool captured = bool(live_[opponent] & bit);
         if (captured) {
+#ifndef __wasm__
+            update_board_hash(live_[opponent], bit, 2 * opponent);
+            update_board_hash(captured_[side_], bit, 4 + 2 * side_);
+#endif
             live_[opponent] &= ~bit;
             captured_[side_] |= bit;
         } else {
+#ifndef __wasm__
+            update_board_hash(live_[side_], bit, 2 * side_);
+#endif
             empty_ &= ~bit;
             live_[side_] |= bit;
         }
@@ -205,6 +242,33 @@ private:
     int steps_ = 0;
     bool passed_ = false;
     int outcome_ = 0;
+
+#ifndef __wasm__
+    // XOR of the eight board-word contributions in the position key's order.
+    // State (turn, steps, outcome and pass) is applied when the key is read.
+    detail::Word board_hash_ = 0;
+
+    void rebuild_board_hash() {
+        using namespace detail;
+        board_hash_ = 0;
+        for (int side = 0; side < 2; ++side) {
+            board_hash_ ^= position_hash_word(position_hash_mix(live_[side].low), 2 * side);
+            board_hash_ ^= position_hash_word(position_hash_mix(live_[side].high), 2 * side + 1);
+            board_hash_ ^= position_hash_word(position_hash_mix(captured_[side].low), 4 + 2 * side);
+            board_hash_ ^= position_hash_word(position_hash_mix(captured_[side].high), 5 + 2 * side);
+        }
+    }
+
+    void update_board_hash(detail::Bits before, detail::Bits bit, int low_word) {
+        using namespace detail;
+        // A legal action toggles one bit in each changed field. Mixing the
+        // old/new word difference removes its old contribution and adds the new.
+        const int index = low_word + (bit.low == 0);
+        const auto word = bit.low ? before.low : before.high;
+        const auto mask = bit.low ? bit.low : bit.high;
+        board_hash_ ^= position_hash_word(position_hash_mix(word) ^ position_hash_mix(word ^ mask), index);
+    }
+#endif
 
     void finish(int outcome) {
         outcome_ = outcome;

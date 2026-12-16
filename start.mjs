@@ -4,10 +4,14 @@ import { dirname, extname, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import {
+  BOT_PROFILE,
   botPosition,
   botsAvailable,
+  mctsRequest,
   playBot,
+  playMcts,
 } from "./source/lib/release-bot.mjs";
+import { closeMctsSessions } from "./source/lib/mcts-session.mjs";
 import { createLobbies } from "./source/lib/lobbies.ts";
 
 const contentTypes = {
@@ -162,12 +166,26 @@ const server = createServer(async (req, res) => {
       if (method === "GET")
         return sendJson(res, 200, { available: botsAvailable() });
       if (method !== "POST") return allow(res, "GET, POST");
-      const position = botPosition(await readJson(req));
+      const input = await readJson(req);
+      const position = botPosition(input);
       if (!position)
         return sendJson(res, 400, { error: "Некорректная позиция." });
+      const mcts = position.bot === BOT_PROFILE;
+      const request = mcts && mctsRequest(input, position);
+      if (mcts && !request)
+        return sendJson(res, 400, { error: "Некорректный запрос MCTS." });
+      if (res.destroyed) return;
+      const controller = new AbortController();
+      res.once("close", () => controller.abort());
       try {
-        return sendJson(res, 200, { actions: await playBot(position) });
+        const actions = request
+          ? await playMcts(request, controller.signal)
+          : await playBot(position);
+        if (res.destroyed) return;
+        if (!actions) return res.writeHead(204).end();
+        return sendJson(res, 200, { actions });
       } catch (error) {
+        if (res.destroyed) return;
         console.error("Ошибка бота:", error.message);
         return sendJson(res, 503, {
           error: "Бот не смог сделать ход. Попробуйте ещё раз.",
@@ -206,6 +224,7 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
   process.once(signal, () => {
     clearInterval(heartbeat);
     lobbies.close();
+    closeMctsSessions();
     server.close(() => db.close());
   });
 }
